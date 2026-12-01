@@ -30,7 +30,6 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
-import net.minecraft.util.shape.VoxelShapes;
 import net.minecraft.world.World;
 
 public class PushMarbleEntity extends Entity {
@@ -42,6 +41,7 @@ public class PushMarbleEntity extends Entity {
     static final double FLOAT_DEPTH = 0.6;
 
     public static EntityType<PushMarbleEntity> TYPE;
+    private Direction floatDir = null;
 
     public PushMarbleEntity(EntityType<? extends PushMarbleEntity> type, World world) {
         super(type, world);
@@ -79,7 +79,9 @@ public class PushMarbleEntity extends Entity {
     }
 
     public void shovelPush(PlayerEntity player, Direction d) {
-        setVelocity(d.getOffsetX() * CLICK_SPEED, getVelocity().y, d.getOffsetZ() * CLICK_SPEED);
+        this.floatDir = d;
+        double speed = getFluidHeight(FluidTags.LAVA) > 0 ? LAVA_MAX_SPEED : CLICK_SPEED;
+        setVelocity(d.getOffsetX() * speed, getVelocity().y, d.getOffsetZ() * speed);
         velocityDirty = true;
         player.addExhaustion(CLICK_EXHAUSTION);
         playSound(SoundEvents.BLOCK_STONE_HIT, 1.0f, 0.8f);
@@ -126,26 +128,48 @@ public class PushMarbleEntity extends Entity {
             Vec3d v = getVelocity();
             double lava = getFluidHeight(FluidTags.LAVA);
             if (lava > 0) {
-                v = new Vec3d(v.x, (lava - FLOAT_DEPTH) * 0.25, v.z);
-                double h = v.horizontalLength();
-                if (h > LAVA_MAX_SPEED) v = new Vec3d(v.x * LAVA_MAX_SPEED / h, v.y, v.z * LAVA_MAX_SPEED / h);
-                drag = LAVA_DRAG;
+                if (floatDir != null) {
+                    v = new Vec3d(floatDir.getOffsetX() * LAVA_MAX_SPEED, (lava - FLOAT_DEPTH) * 0.25, floatDir.getOffsetZ() * LAVA_MAX_SPEED);
+                    drag = 1.0;
+                } else {
+                    v = new Vec3d(v.x, (lava - FLOAT_DEPTH) * 0.25, v.z);
+                    double h = v.horizontalLength();
+                    if (h > LAVA_MAX_SPEED) v = new Vec3d(v.x * LAVA_MAX_SPEED / h, v.y, v.z * LAVA_MAX_SPEED / h);
+                    drag = LAVA_DRAG;
+                }
             } else {
                 v = v.add(0, -0.04, 0);
-                drag = isOnGround() ? getWorld().getBlockState(getVelocityAffectingPos()).getBlock().getSlipperiness() * 0.98 : 0.98;
+                if (isOnGround()) {
+                    floatDir = null;
+                    drag = getWorld().getBlockState(getVelocityAffectingPos()).getBlock().getSlipperiness() * 0.98;
+                } else {
+                    drag = 0.98;
+                }
             }
             setVelocity(v);
-            var others = getWorld().getEntitiesByClass(PushMarbleEntity.class, box.stretch(v).expand(0.01), e -> e != this)
-                    .stream().map(e -> VoxelShapes.cuboid(e.getBoundingBox())).toList();
-            move(MovementType.SELF, others.isEmpty() ? v : Entity.adjustMovementForCollisions(this, v, box, getWorld(), others));
+            move(MovementType.SELF, v);
+            if (horizontalCollision) {
+                if (floatDir != null) {
+                    floatDir = null;
+                    playSound(SoundEvents.BLOCK_STONE_HIT, 0.6f, 0.8f);
+                }
+                setVelocity(0, getVelocity().y, 0);
+            }
         }
         Vec3d delta = getPos().subtract(before);
         if (delta.lengthSquared() > 1.0E-7) {
             for (Entity e : riders) {
                 boolean ours = e instanceof PlayerEntity p ? p.isMainPlayer() : !getWorld().isClient;
-                if (ours) e.move(MovementType.SHULKER, delta);
+                if (ours) {
+                    boolean wasOnGround = e.isOnGround();
+                    e.move(MovementType.SHULKER, delta);
+                    if (wasOnGround && delta.y <= 0 && e.getVelocity().y <= 0) {
+                        e.setOnGround(true);
+                    }
+                }
             }
         }
+        pushIntersectingEntities(box);
 
         if (!getWorld().isClient) {
             Vec3d after = getVelocity();
@@ -159,6 +183,35 @@ public class PushMarbleEntity extends Entity {
         }
     }
 
+    private void pushIntersectingEntities(Box beforeBox) {
+        Box box = getBoundingBox();
+        for (Entity e : getWorld().getOtherEntities(this, box, e -> !e.noClip && !(e instanceof PushMarbleEntity))) {
+            boolean ours = e instanceof PlayerEntity p ? p.isMainPlayer() : !getWorld().isClient;
+            if (!ours) continue;
+            Box eb = e.getBoundingBox();
+            if (eb.minY >= beforeBox.maxY - 0.25 || eb.minY >= box.maxY - 0.35) {
+                double dy = box.maxY - eb.minY;
+                if (dy > 0) {
+                    e.setPosition(e.getX(), e.getY() + dy, e.getZ());
+                    if (e.getVelocity().y < 0) e.setVelocity(e.getVelocity().x, 0, e.getVelocity().z);
+                    e.setOnGround(true);
+                }
+            } else {
+                double dxPos = box.maxX - eb.minX;
+                double dxNeg = eb.maxX - box.minX;
+                double dzPos = box.maxZ - eb.minZ;
+                double dzNeg = eb.maxZ - box.minZ;
+                double minX = dxPos < dxNeg ? dxPos : -dxNeg;
+                double minZ = dzPos < dzNeg ? dzPos : -dzNeg;
+                if (Math.abs(minX) < Math.abs(minZ)) {
+                    e.move(MovementType.SHULKER, new Vec3d(minX, 0, 0));
+                } else {
+                    e.move(MovementType.SHULKER, new Vec3d(0, 0, minZ));
+                }
+            }
+        }
+    }
+
     private int lerpSteps;
     private double lerpX, lerpY, lerpZ;
 
@@ -167,7 +220,7 @@ public class PushMarbleEntity extends Entity {
         lerpX = x;
         lerpY = y;
         lerpZ = z;
-        lerpSteps = 3;
+        lerpSteps = 1;
     }
 
     @Override
@@ -180,7 +233,9 @@ public class PushMarbleEntity extends Entity {
     @Override
     public boolean handleAttack(Entity attacker) {
         if (!getWorld().isClient && attacker instanceof PlayerEntity p) {
-            if (p.isCreative()) {
+            if (isShovel(p.getMainHandStack())) {
+                shovelPush(p, awayFromHit(p.getX() - getX(), p.getZ() - getZ()));
+            } else if (p.isCreative()) {
                 discard();
             } else if (p.getMainHandStack().isIn(ItemTags.PICKAXES)) {
                 dropStack(new ItemStack(ModBlocks.GREEN_PUSH_MARBLE));
@@ -190,15 +245,23 @@ public class PushMarbleEntity extends Entity {
         return true;
     }
 
-    @Override public boolean isCollidable() { return getWorld().isClient; }
+    @Override public boolean isCollidable() { return !isRemoved(); }
     @Override public boolean canHit() { return !isRemoved(); }
     @Override public boolean isPushable() { return false; }
     @Override public boolean isPushedByFluids() { return false; }
     @Override public ItemStack getPickBlockStack() { return new ItemStack(ModBlocks.GREEN_PUSH_MARBLE); }
 
     @Override protected void initDataTracker(DataTracker.Builder builder) {}
-    @Override protected void readCustomDataFromNbt(NbtCompound nbt) {}
-    @Override protected void writeCustomDataToNbt(NbtCompound nbt) {}
+
+    @Override
+    protected void readCustomDataFromNbt(NbtCompound nbt) {
+        floatDir = nbt.contains("FloatDir") ? Direction.fromHorizontal(nbt.getInt("FloatDir")) : null;
+    }
+
+    @Override
+    protected void writeCustomDataToNbt(NbtCompound nbt) {
+        if (floatDir != null) nbt.putInt("FloatDir", floatDir.getHorizontal());
+    }
 
     public record WalkPush(int dir) implements CustomPayload {
         public static final Id<WalkPush> ID = new Id<>(Identifier.of(HedgehogSagaMod.MOD_ID, "walk_push"));

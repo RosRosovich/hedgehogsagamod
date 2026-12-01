@@ -17,6 +17,15 @@ public class PushMarbleBlock extends Block {
     }
 
     @Override
+    protected void onBlockBreakStart(BlockState state, World world, BlockPos pos, PlayerEntity player) {
+        if (!PushMarbleEntity.isShovel(player.getMainHandStack())) return;
+        if (!world.isClient) {
+            var dir = PushMarbleEntity.awayFromHit(player.getX() - (pos.getX() + 0.5), player.getZ() - (pos.getZ() + 0.5));
+            PushMarbleEntity.fromBlock(world, pos).shovelPush(player, dir);
+        }
+    }
+
+    @Override
     protected ItemActionResult onUseWithItem(ItemStack stack, BlockState state, World world, BlockPos pos, PlayerEntity player, Hand hand, BlockHitResult hit) {
         if (!PushMarbleEntity.isShovel(stack)) return ItemActionResult.PASS_TO_DEFAULT_BLOCK_INTERACTION;
         if (!world.isClient) {
